@@ -89,7 +89,9 @@ Le commit de test cassé (`7649396`) n'a passé que 1 check sur 3 :
 
 ![Historique des checks](docs/captures/etape12-historique-checks.png)
 
-Fusion bloquée tant que la branche n'est pas à jour avec `main` (règle *up to date*) :
+PR avec un test cassé : la fusion est bloquée tant que les checks requis échouent.
+(Le job Python 3.11 est annulé automatiquement dès que le job 3.12 échoue : c'est le
+comportement `fail-fast` par défaut de la matrice.)
 
 ![Bouton Merge grisé](docs/captures/etape12-merge-grise.png)
 
