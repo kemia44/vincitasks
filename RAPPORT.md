@@ -106,6 +106,117 @@ comportement `fail-fast` par défaut de la matrice.)
 
 ## Jour 2 – Build, versionnement et déploiement continu
 
+### Image Docker
+
+`Dockerfile` multi-stage sur `python:3.12-slim` : l'étape `build` installe les dépendances
+dans `/install`, l'image finale ne copie que ce résultat. L'application tourne avec
+gunicorn sur le port 8000, sous un utilisateur non root (UID 10001), avec un `HEALTHCHECK`
+sur `/health`. La version est passée au build (`APP_VERSION`) et la base SQLite est
+écrite dans `/tmp`. Le `.dockerignore` exclut `.git`, `.venv`, `tests`, `*.db`, etc.
+
+Test en local : la version attendue répond et l'utilisateur n'est pas root.
+
+![Test de l'image en local](docs/captures/j2-test-local.png)
+
+| Image de base | Taille |
+|---|---|
+| `python:3.12-slim` | 196 Mo |
+| `python:3.12` (complète) | 1,64 Go |
+
+L'image slim est environ 8 fois plus légère : téléchargement et déploiement plus rapides,
+et moins de paquets inutiles donc moins de failles potentielles.
+
+![Comparaison des tailles](docs/captures/j2-tailles-images.png)
+
+### Publication sur GHCR
+
+Workflow `cd.yml`, déclenché sur `main` et sur les tags `v*.*.*`. Le job `image` a
+uniquement `contents: read` et `packages: write`, se connecte avec `GITHUB_TOKEN` (aucun
+secret en clair), calcule les tags `sha-xxxxxxx` et `1.0.0`, et utilise le cache de build
+GitHub (`type=gha`).
+
+**Digest de l'image 1.0.0 :**
+`sha256:55c9657fd73b3c62ef5c03428e7cab420e377c0ed2a1da154eca831da0c2595e`
+
+**Tag ou digest :** un tag (`1.0.0`, `sha-xxxxxxx`) est une étiquette lisible mais
+modifiable, qu'on peut réattribuer à une autre image. Un digest est l'empreinte du
+contenu de l'image : il est immuable et désigne toujours exactement la même image, c'est
+pourquoi on déploie par digest.
+
+### Environnements et déploiement continu
+
+| Environnement | Protection |
+|---|---|
+| `recette` | Aucune approbation. Seuls `main` et les tags `v*` peuvent y déployer. |
+| `production` | Approbation obligatoire, contournement par les administrateurs désactivé. Seuls `main` et les tags `v*` peuvent y déployer. |
+
+**Travail seul :** je suis l'approbateur de la production et *Prevent self-review* n'est
+pas activé. Chaque mise en production reste une décision explicite et tracée, mais en
+binôme une autre personne devrait valider.
+
+![Environnement production](docs/captures/j2-environnement-production.png)
+
+Chaîne : `image` → `deploy-recette` → `deploy-production`. Les jobs de déploiement n'ont
+que `packages: read` (et `contents: read` pour récupérer les scripts). Ils déploient
+l'image **par digest**, puis le test de fumée vérifie que `/health` renvoie la version
+attendue.
+
+Attente d'approbation avant la production :
+
+![Attente d'approbation](docs/captures/j2-attente-approbation.png)
+
+Résumé écrit en fin de déploiement :
+
+![Résumé du déploiement](docs/captures/j2-resume-deploiement.png)
+
+### Release v1.1.0
+
+Le job `release` ne tourne que sur les tags, après la production, et il est le seul à
+avoir `contents: write`.
+
+![Pipeline complet de la v1.1.0](docs/captures/j2-pipeline-release.png)
+
+**Pourquoi une version mineure :** la v1.1.0 ajoute une fonctionnalité (le champ
+`priorite`) rétrocompatible : le champ est facultatif, vaut `normale` par défaut, et les
+anciens appels à l'API fonctionnent sans changement. Ce n'est ni un correctif (1.0.1), ni
+une rupture de compatibilité (2.0.0).
+
+### Retour arrière
+
+Workflow `rollback.yml` lancé à la main avec une version. Il passe par l'approbation de
+la production, échoue clairement si l'image n'existe pas, puis déploie et lance le test de
+fumée avec la version demandée.
+
+**Exercice d'incident (retour de la 1.1.0 à la 1.0.0) :**
+
+| Étape | Heure |
+|---|---|
+| Décision | 18h45 |
+| Lancement du workflow | 18h45:51 |
+| Approbation | 18h46:28 |
+| Test de fumée réussi | 18h46:40 |
+
+**Temps de restauration : environ 2 minutes.** L'exécution technique ne dure que 12 s :
+le reste est du temps humain (lancer le workflow, puis approuver).
+
+![Rollback réussi](docs/captures/j2-rollback.png)
+
+**Deux idées pour le réduire :**
+
+1. **Rollback automatique** : si le test de fumée échoue après une mise en production, le
+   pipeline redéploie automatiquement la version précédente.
+2. **Retour arrière simplifié** : revenir à une version déjà validée est peu risqué. On
+   peut permettre à une astreinte de le lancer sans attendre d'approbation, ou le
+   déclencher depuis une alerte de supervision.
+
+### Difficultés rencontrées
+
+- Tag `v1.1.0` créé sans `git pull` préalable : il pointait sur un commit sans le job
+  `release`. Tag supprimé puis recréé sur le bon commit.
+- L'exécution CD de l'ancien tag est restée en attente et a bloqué l'environnement
+  `recette`. Leçon : annuler les exécutions obsolètes avant de recréer un tag.
+
+
 ## Jour 3 – Sécurité dans le pipeline (secrets, SAST, SCA)
 
 ## Jour 4 – DAST, non-régression, performance du pipeline
