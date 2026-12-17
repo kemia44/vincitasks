@@ -1,0 +1,3 @@
+# STORAGE_SECRET_ACCESS_KEY exposée dans le commit initial
+# Révoquée le 2026-12-17, remplacée par une variable d'environnement
+352052af8cd3bc358f5dc70e56c289d2b3240289:app/config.py:generic-api-key:10
