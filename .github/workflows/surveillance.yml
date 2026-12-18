@@ -1,0 +1,34 @@
+name: Surveillance CD
+
+# Contrôle ajouté après l'analyse de cause du jour 4 : un déploiement resté
+# « en attente » (approbation oubliée ou mal configurée) doit faire du bruit.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  deploiements-bloques:
+    name: Déploiements bloqués
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SEUIL_HEURES: "4"
+    steps:
+      - name: Chercher les exécutions CD en attente depuis trop longtemps
+        run: |
+          BLOQUES=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow cd.yml \
+            --status waiting --limit 50 --json databaseId,createdAt,displayTitle \
+            --jq "[.[] | select(now - (.createdAt | fromdate) > ($SEUIL_HEURES * 3600))]")
+          NB=$(echo "$BLOQUES" | jq length)
+          echo "### Exécutions CD en attente depuis plus de ${SEUIL_HEURES} h : $NB" >> "$GITHUB_STEP_SUMMARY"
+          echo "$BLOQUES" | jq -r '.[] | "- \(.createdAt) : \(.displayTitle) (run \(.databaseId))"' >> "$GITHUB_STEP_SUMMARY"
+          if [ "$NB" -gt 0 ]; then
+            echo "::error::$NB déploiement(s) bloqué(s) en attente d'approbation depuis plus de ${SEUIL_HEURES} h"
+            exit 1
+          fi
