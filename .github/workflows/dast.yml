@@ -1,0 +1,60 @@
+name: DAST
+
+on:
+  workflow_run:
+    workflows: [CD]
+    types: [completed]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  zap:
+    name: DAST (OWASP ZAP)
+    runs-on: ubuntu-latest
+    # Après le CD : seulement s'il a réussi
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        # Pas de ref: head_sha avec workflow_run (risque « pwn request » signalé par Semgrep) :
+        # on récupère la dernière version de main, celle que le CD vient de déployer
+        with:
+          persist-credentials: false
+
+      - name: Construire et démarrer l'application (recette simulée)
+        run: |
+          docker build -t vincitasks:dast --build-arg APP_VERSION=dast .
+          docker run -d --name vincitasks-dast -e SECRET_KEY=dast-non-secret \
+            -p 8000:8000 vincitasks:dast
+          bash scripts/smoke-test.sh dast
+
+      - name: Créer une tâche de test
+        run: |
+          curl -fsS -X POST http://localhost:8000/tasks \
+            -H "Content-Type: application/json" \
+            -d '{"title": "Tâche de test DAST"}'
+
+      - name: Scan baseline OWASP ZAP
+        run: |
+          chmod a+w "$PWD"
+          docker run --rm --network host -v "$PWD:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t http://localhost:8000/tasks -c zap-rules.tsv \
+            -r zap-rapport.html -J zap-rapport.json -I
+
+      - name: Archiver le rapport ZAP
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rapport-zap
+          path: |
+            zap-rapport.html
+            zap-rapport.json
+          retention-days: 90
+
+      - name: Arrêter l'application
+        if: always()
+        run: docker rm -f vincitasks-dast
