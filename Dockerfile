@@ -9,6 +9,10 @@ FROM python:3.12-slim
 ENV VINCITASKS_DB=/tmp/vincitasks.db \
     PYTHONUNBUFFERED=1
 WORKDIR /app
+# Applique les correctifs de sécurité Debian publiés après l'image de base
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin appuser
 COPY --from=build /install /usr/local
 COPY app/ app/
