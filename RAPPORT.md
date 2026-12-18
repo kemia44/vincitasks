@@ -437,3 +437,186 @@ signale de nouveau la faille et le pipeline échoue (R8 appliquée par l'outil).
 
 
 ## Jour 4 – DAST, non-régression, performance du pipeline
+
+### DAST avec OWASP ZAP
+
+Workflow `dast.yml`, déclenché après le CD (`workflow_run`, uniquement si le CD a réussi),
+à la demande, et sur les PR vers `main` (ajout personnel : détecter avant la fusion, et
+pouvoir tester le workflow avant qu'il soit sur `main`). Le job construit l'image, démarre
+l'application sur le runner (recette simulée, vérifiée par `smoke-test.sh`), crée une
+tâche, lance `zap-baseline.py` avec `zap-rules.tsv` puis archive `zap-rapport.html` et
+`zap-rapport.json` pendant 90 jours (`if: always()`).
+
+Premier scan : le job échoue sur la règle 10021.
+
+![DAST en échec](docs/captures/j4-dast-echec.png)
+![Rapport ZAP](docs/captures/j4-rapport-zap.png)
+
+| Alerte | ID | Décision | Justification (PSSI) |
+|---|---|---|---|
+| X-Content-Type-Options absent | 10021 | **FAIL** | Le navigateur pourrait interpréter une réponse autrement que comme du JSON. Anomalie de sévérité moyenne, donc bloquante (R4) |
+| Content-Security-Policy absente | 10038 | **FAIL** (WARN au départ) | Pour une API JSON, `default-src 'none'` ne coûte rien. Une fois corrigée, la passer en FAIL empêche toute régression |
+| Contenu stockable / non stockable | 10049 | **IGNORE** | Purement informatif : concerne la mise en cache, pas une faille. `Cache-Control: no-store` est de toute façon appliqué |
+| Permissions-Policy absente | 10063 | **WARN** | L'API n'utilise ni caméra ni géolocalisation : risque faible, corrigé mais non bloquant |
+| Cross-Origin-Resource-Policy | 90004 | **WARN** | Risque faible pour une API sans front-end, corrigé mais non bloquant |
+| CSP : directive sans repli | 10055 | **WARN** | Apparue après l'ajout de la CSP (`base-uri`, `frame-ancestors`, `form-action` ne se replient pas sur `default-src`). Corrigée |
+
+### Correction et non-régression du DAST
+
+Une fonction `@app.after_request` dans `app/__init__.py` ajoute à **toutes** les réponses
+(404 comprises) : `X-Content-Type-Options: nosniff`, `Content-Security-Policy:
+default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'`,
+`Cache-Control: no-store`, `Cross-Origin-Resource-Policy: same-origin` et
+`Permissions-Policy`.
+
+`tests/test_en_tetes.py` vérifie ces en-têtes sur 6 routes (santé, liste, recherche, tâche
+introuvable, route inexistante, création). Écrit avant la correction : **6 échecs**, puis
+tous verts.
+
+![Test des en-têtes en échec](docs/captures/j4-en-tetes-echec.png)
+
+Corriger une alerte en a révélé une autre (10055) : il faut relancer le scan après chaque
+correction. Scan final : **0 FAIL, 0 WARN**, 67 règles passées.
+
+![DAST vert](docs/captures/j4-dast-vert.png)
+
+**Difficulté :** la PR est restée bloquée alors que tous les checks étaient verts.
+Semgrep avait ouvert une conversation sur `dast.yml` : `workflow_run` combiné à un checkout
+de `head_sha` permet une attaque « pwn request » (code d'une PR exécuté avec les droits du
+dépôt). La règle « conversations résolues » a empêché de fusionner sans traiter l'alerte.
+Correction : checkout par défaut (dernière version de `main`, celle que le CD vient de
+déployer).
+
+### IAST pédagogique
+
+**Fonctionnement :** le test remplace `get_db()` par une sonde qui enveloppe la connexion :
+chaque appel à `execute()` (le puits SQL) est intercepté pendant l'exécution réelle. Les
+requêtes de test envoient un marqueur (`ZZTAINTZZ`) dans les entrées utilisateur. Si le
+marqueur apparaît dans le texte SQL lui-même, et non dans les paramètres liés, la donnée a
+suivi un flux jusqu'au puits sans paramétrage : le test échoue.
+
+| Code | Résultat |
+|---|---|
+| Premier commit (`352052a`) | **1 échec** sur `/tasks/search` : `SELECT * FROM tasks WHERE title LIKE '%ZZTAINTZZ%'` |
+| Code corrigé au jour 3 | **3 succès** |
+
+```
+FAILED tests/test_iast.py::test_aucune_entree_utilisateur_dans_le_sql[get-/tasks/search?q=ZZTAINTZZ-None]
+1 failed, 2 passed
+```
+
+![Test IAST en succès](docs/captures/j4-iast-ok.png)
+
+**Failles que ce test ne peut pas détecter :**
+- la désérialisation YAML : seul le puits SQL est instrumenté ;
+- `debug=True` et `0.0.0.0` : ce sont des réglages, pas un flux de données, et le test
+  passe par le client Flask, pas par `wsgi.py` ;
+- les secrets en dur, les dépendances vulnérables, les en-têtes manquants : aucun flux
+  vers un puits ;
+- l'absence d'authentification : faille de logique, invisible pour un suivi de données ;
+- les routes non couvertes par les tests et les données transformées (encodées) avant le
+  puits : l'IAST ne voit que ce que les tests exécutent.
+
+### Performance du pipeline
+
+Le détail des étapes montre que les exécutions sont déjà courtes : dans le DAST, 62 s sur
+82 sont passées dans ZAP, le build Docker n'en prend que 13. Le gain se trouve dans les
+**exécutions inutiles**, pas dans la durée de chacune.
+
+| Workflow | Durée avant | Optimisation | Durée après |
+|---|---|---|---|
+| CI | ~41 s (35 à 66 s) | `paths-ignore` docs/Markdown sur `push` main, `timeout-minutes: 10` (concurrency déjà en place) | 48 à 79 s par exécution (inchangé, variation des runners) ; **0 s** pour une fusion de documentation |
+| Sécurité | ~52 s (40 à 71 s) | `paths-ignore` sur `push` main, `concurrency` + `cancel-in-progress`, `timeout-minutes: 15` | 41 à 56 s par exécution ; **0 s** pour une fusion de documentation |
+| CD | 54 s de jobs (25 + 15 + 14), 414 s avec l'attente d'approbation | `paths-ignore` sur `push` main, `timeout-minutes: 15` | **0 s** et aucune demande d'approbation pour une fusion de documentation |
+| DAST | ~95 s sur PR, 82 s après CD | `concurrency` + `cancel-in-progress`, `timeout-minutes: 15` | 91 à 99 s par exécution ; plus de DAST après un CD de documentation |
+
+- Le `paths-ignore` n'est **pas** appliqué aux `pull_request` : les checks étant
+  obligatoires, une PR de documentation resterait bloquée en attente de checks jamais lancés.
+- `timeout-minutes` ne réduit pas la durée normale : il limite le pire cas (6 h par défaut
+  sans timeout) et protège le SLO.
+- La durée d'une exécution n'a pas baissé : elle varie surtout avec la charge des runners
+  (jusqu'à 97 s pour la CI quand les PR Dependabot tournaient en même temps). Le gain mesuré
+  est le **nombre d'exécutions évitées**, vérifié à la fusion de ce rapport (PR de
+  documentation uniquement) : aucune exécution de CI, Sécurité, CD ni DAST sur `main`.
+- Avant l'optimisation, chaque fusion du rapport lançait 4 workflows (~4 min de runner) et
+  une demande d'approbation de production pour rien.
+
+### Indicateurs DORA et SLO
+
+```
+=== Indicateurs DORA sur 7 jours ===
+Fréquence de déploiement : 7, soit 1.00 par jour
+Délai de mise en production : médiane 4.8 min
+Taux d'échec des changements : 57 % (1 rollback(s))
+Temps de restauration (rollback) : médiane 0.9 min
+
+=== Performance de la CI (64 exécutions) ===
+Durée médiane : 0.6 min, p95 : 1.0 min
+Taux de succès : 88 %
+SLO 95 % des CI < 10 min : respecté
+```
+
+| Indicateur | Hypothèse du script | Est-ce réaliste ici ? |
+|---|---|---|
+| Fréquence | Un déploiement = une exécution CD réussie | Non : v1.0.0 et v1.1.0 sont comptées deux fois (push `main` + tag, même code), et une fusion de documentation comptait comme un déploiement |
+| Taux d'échec | Un échec = un CD en échec ou un rollback | **57 % est faux** : les 7 « échecs » sont les exécutions bloquées par l'approbation de recette puis annulées, aucune n'a atteint la production. Le rollback était un exercice. Taux réel ≈ 0 % |
+| Délai de mise en production | Date du commit → fin du CD | Le commit est celui de la fusion : le temps de développement et de revue est ignoré, l'attente d'approbation est incluse |
+| Temps de restauration | Durée du workflow de rollback | 0,9 min ne mesure que l'exécution : il manque la détection et la décision (~2 min mesurées au jour 2) |
+| CI | Toutes les exécutions, création → fin | PR et `main` mélangées, attente de runner incluse, échantillon faible pour un p95 |
+
+**Pour une vraie équipe :** compter les déploiements réussis dans l'environnement
+`production` (API Deployments, un seul par SHA) ; compter comme échec un incident réel
+(rollback, hotfix, ticket relié au déploiement), pas une exécution annulée ; mesurer la
+restauration de l'alerte de supervision au retour à la normale ; le délai depuis le premier
+commit de la PR ; sur 30 à 90 jours, en suivant la tendance. Le SLO « 95 % des CI < 10 min »
+est largement respecté (p95 = 1 min) : un objectif de 5 min serait plus utile.
+
+### Analyse de cause : CD bloqué pendant deux jours
+
+**1. Symptôme.** Workflow CD, job « Déploiement recette », état `waiting` (« recette needs
+approval to start deploying changes ») sur les 8 exécutions du 16/12 18 h 33 au 18/12.
+Aucun déploiement pendant deux jours, DAST post-CD jamais déclenché, taux d'échec DORA
+faussé à 57 %. Découvert en relevant les durées des workflows (étape 4).
+
+**2. Composant défaillant.** La **configuration** de l'environnement GitHub `recette`
+(protection « Required reviewers »). Ni le code, ni les dépendances, ni les outils.
+
+**3. Cinq pourquoi.**
+
+1. Pourquoi rien n'a été déployé ? Les exécutions CD restaient bloquées avant la recette.
+2. Pourquoi bloquées ? L'environnement `recette` exigeait une approbation que personne ne
+   donnait.
+3. Pourquoi une approbation sur la recette ? La règle a été ajoutée lors de la création
+   des environnements au jour 2, en même temps que celle de la production, à la main dans
+   l'interface, sans relecture.
+4. Pourquoi personne ne l'a vu ? Une exécution en attente est jaune, pas rouge : aucune
+   notification d'échec, et les PR continuaient d'être fusionnées. Seuls les checks des PR
+   étaient suivis, pas le CD après la fusion.
+5. Pourquoi aucun contrôle ne l'a signalé ? **Cause principale : rien ne surveillait le
+   pipeline après la fusion, et la configuration des environnements n'est ni versionnée ni
+   vérifiée.**
+
+**4. Correction et contrôle ajouté.** Approbation retirée de la recette, 7 exécutions
+obsolètes annulées, CD et DAST post-CD allés au bout. Le CD complet est ensuite repassé en ~1 min de jobs :
+
+![CD réparé](docs/captures/j4-cd-repare.png)
+
+Nouveau workflow `surveillance.yml` :
+chaque heure, il échoue (et GitHub notifie) si une exécution CD est en attente depuis plus
+de 4 h, et liste les exécutions concernées dans le résumé. Le blocage aurait été détecté en
+4 h au lieu de deux jours. Proposition complémentaire : décrire les environnements en code
+(Terraform, provider GitHub) relu en PR.
+
+### Mise à jour de la matrice PSSI (R9)
+
+| Règle | Contrôle automatisé | Où dans le pipeline | Preuve produite | Limite ou risque résiduel |
+|---|---|---|---|---|
+| R9 Tests de sécurité dynamiques en recette | OWASP ZAP baseline, règles `zap-rules.tsv` (FAIL bloquant) ; test de non-régression des en-têtes ; test IAST | `dast.yml` sur chaque PR et après chaque CD réussi | Rapports HTML/JSON archivés 90 jours, logs du job | **Partiellement couverte** : le scan tourne sur une recette simulée (le runner) et le DAST post-CD s'exécute **après** la production, pas avant. Proposition : déplacer le scan dans `cd.yml` entre `deploy-recette` et `deploy-production` (`needs:`), sur la vraie recette. Le scan baseline est passif : pas d'attaque active (`zap-full-scan`) ni de test authentifié |
+
+### Difficultés rencontrées
+
+- Le dossier fourni « code de départ » n'était pas l'archive des ressources : il
+  correspondait au premier commit du dépôt.
+- La correction d'une alerte ZAP (CSP) en a fait apparaître une nouvelle (10055).
+- Semgrep a bloqué la fusion du workflow DAST lui-même (risque « pwn request »).
+- Les mesures de l'étape 4 ont révélé un CD bloqué depuis deux jours (analyse ci-dessus).
