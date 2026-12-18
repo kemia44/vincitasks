@@ -10,10 +10,15 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: dast-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   zap:
     name: DAST (OWASP ZAP)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Après le CD : seulement s'il a réussi
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     permissions:
