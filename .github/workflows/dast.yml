@@ -20,9 +20,9 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        # Pas de ref: head_sha avec workflow_run (risque « pwn request » signalé par Semgrep) :
+        # on récupère la dernière version de main, celle que le CD vient de déployer
         with:
-          # Après le CD : on teste exactement le commit qui vient d'être déployé
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       - name: Construire et démarrer l'application (recette simulée)
